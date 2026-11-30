@@ -142,13 +142,8 @@ where
         }
         drop(index_storage);
 
-        let inner = self.inner.clone();
-        let subscribed_to_for_spawn = subscribed_to.clone();
-
-        spawn(async move {
-            // TODO: Ignore topics broadcasted from fetch_events _if_ any real time has been broadcasted already.
-            inner.fetch_events(subscribed_to_for_spawn, sender).await;
-        });
+        // TODO: Ignore topics broadcasted from fetch_events _if_ any real time has been broadcasted already.
+        let backfill = spawn(self.inner.backfill(subscribed_to.clone(), sender));
 
         Ok(ActiveSubscription::new(
             subscription_internal_id,
@@ -157,6 +152,7 @@ where
             self.listeners_topics.clone(),
             subscribed_to,
             receiver,
+            Some(backfill),
         ))
     }
 

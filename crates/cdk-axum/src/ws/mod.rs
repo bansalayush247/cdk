@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
@@ -13,7 +13,7 @@ use cdk::ws::{
 use cdk_common::terminal::escape_control;
 use futures::StreamExt;
 use serde_json::error::Category;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::MintState;
 
@@ -24,8 +24,9 @@ mod unsubscribe;
 pub(crate) const MAX_SUBSCRIPTIONS_PER_CONNECTION: usize = 100;
 pub(crate) const MAX_FILTERS_PER_SUBSCRIPTION: usize = 1000;
 
-/// How long a stopping mint waits for a client to take its close frame.
-const CLOSE_FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long a stopping mint waits for a client to take the notifications
+/// still owed to it and its close frame.
+const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 async fn process(
     context: &mut WsContext,
@@ -148,6 +149,43 @@ pub struct WsContext {
     state: MintState,
     subscriptions: HashMap<Arc<SubId>, tokio::task::JoinHandle<()>>,
     publisher: mpsc::Sender<(Arc<SubId>, NotificationPayload<QuoteId>)>,
+    /// Set when the mint is stopping. The subscription forwarders then hand
+    /// over what they have already received and end.
+    flush: watch::Sender<bool>,
+}
+
+impl WsContext {
+    /// End the subscription forwarders, keeping what they already received
+    ///
+    /// Each forwarder queues the notifications its subscription holds and
+    /// ends. A forwarder waits for room in the connection's queue, so the
+    /// caller has to keep taking from the queue while this runs, and to
+    /// [`close`](Self::close) the context if it gives up on it.
+    async fn flush(&mut self) {
+        self.flush.send_replace(true);
+        let sub_ids: Vec<_> = self.subscriptions.keys().cloned().collect();
+        for sub_id in sub_ids {
+            if let Some(forwarder) = self.subscriptions.get_mut(&sub_id) {
+                let _ = forwarder.await;
+            }
+            // A joined handle must not be awaited again.
+            self.subscriptions.remove(&sub_id);
+        }
+    }
+
+    async fn close(&mut self) {
+        let handles: Vec<_> = self
+            .subscriptions
+            .drain()
+            .map(|(_, handle)| handle)
+            .collect();
+        for handle in &handles {
+            handle.abort();
+        }
+        for handle in handles {
+            let _ = handle.await;
+        }
+    }
 }
 
 impl Drop for WsContext {
@@ -166,33 +204,91 @@ impl Drop for WsContext {
 /// keep them in a hashmap, and will have a single subscriber for all of them.
 ///
 /// The connection ends when `connection` reports that the mint is stopping:
-/// the client is sent a "going away" close frame and the loop exits, which
-/// drops the guard and lets the mint finish stopping.
+/// the client is sent the notifications its subscriptions have received up to
+/// then, followed by a "going away" close frame. Returning drops the guard
+/// and lets the mint finish stopping.
 pub async fn main_websocket(mut socket: WebSocket, state: MintState, connection: ConnectionGuard) {
-    tokio::select! {
-        biased;
-        _ = connection.closed() => {}
-        _ = serve_messages(&mut socket, state) => return,
-    }
-    tracing::debug!("Mint is stopping, closing ws");
-    let _ = tokio::time::timeout(
-        CLOSE_FRAME_TIMEOUT,
-        socket.send(Message::Close(Some(CloseFrame {
-            code: axum::extract::ws::close_code::AWAY,
-            reason: "mint is shutting down".into(),
-        }))),
-    )
-    .await;
-}
-
-async fn serve_messages(socket: &mut WebSocket, state: MintState) {
     let (publisher, mut subscriber) = mpsc::channel(100);
+    let (flush, _) = watch::channel(false);
     let mut context = WsContext {
         state,
         subscriptions: HashMap::new(),
         publisher,
+        flush,
     };
 
+    let stopping = tokio::select! {
+        biased;
+        _ = connection.closed() => true,
+        _ = serve_messages(&mut socket, &mut context, &mut subscriber) => false,
+    };
+    if !stopping {
+        context.close().await;
+        return;
+    }
+
+    tracing::debug!("Mint is stopping, closing ws");
+    // Notifications of a subscription the client has dropped may still be
+    // queued. Only the active ones are owed.
+    let active: HashSet<Arc<SubId>> = context.subscriptions.keys().cloned().collect();
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
+        // The forwarders wait for room in the queue, so it is emptied while
+        // they hand over what they hold. None of it is dropped for being
+        // more than the queue takes at once.
+        let flush = context.flush();
+        tokio::pin!(flush);
+        let mut flushing = true;
+        loop {
+            let next = match flushing {
+                true => tokio::select! {
+                    biased;
+                    next = subscriber.recv() => next,
+                    _ = &mut flush => {
+                        flushing = false;
+                        continue;
+                    }
+                },
+                false => subscriber.try_recv().ok(),
+            };
+            let Some((sub_id, payload)) = next else {
+                break;
+            };
+            if !active.contains(&sub_id) {
+                continue;
+            }
+            let Some(message) = notification_text(sub_id, payload) else {
+                continue;
+            };
+            if let Err(err) = socket.send(Message::Text(message.into())).await {
+                tracing::debug!("Could not send websocket message while closing: {}", err);
+                return;
+            }
+        }
+        let _ = socket
+            .send(Message::Close(Some(CloseFrame {
+                code: axum::extract::ws::close_code::AWAY,
+                reason: "mint is shutting down".into(),
+            })))
+            .await;
+    })
+    .await;
+    // A client that did not keep up leaves forwarders waiting on the queue.
+    context.close().await;
+}
+
+/// Serialize a subscription notification into the text of its frame.
+fn notification_text(sub_id: Arc<SubId>, payload: NotificationPayload<QuoteId>) -> Option<String> {
+    let notification = notification_to_ws_message(NotificationInner { sub_id, payload });
+    serde_json::to_string(&notification)
+        .inspect_err(|err| tracing::error!("Could not serialize notification: {}", err))
+        .ok()
+}
+
+async fn serve_messages(
+    socket: &mut WebSocket,
+    context: &mut WsContext,
+    subscriber: &mut mpsc::Receiver<(Arc<SubId>, NotificationPayload<QuoteId>)>,
+) {
     loop {
         tokio::select! {
             Some((sub_id, payload)) = subscriber.recv() => {
@@ -201,16 +297,8 @@ async fn serve_messages(socket: &mut WebSocket, state: MintState) {
                     // unsubscribed from the subscription manager, just ignore it.
                     continue;
                 }
-                let notification = notification_to_ws_message(NotificationInner {
-                    sub_id,
-                    payload,
-                });
-                let message = match serde_json::to_string(&notification) {
-                    Ok(message) => message,
-                    Err(err) => {
-                        tracing::error!("Could not serialize notification: {}", err);
-                        continue;
-                    }
+                let Some(message) = notification_text(sub_id, payload) else {
+                    continue;
                 };
 
                 if let Err(err)= socket.send(Message::Text(message.into())).await {
@@ -262,7 +350,7 @@ async fn serve_messages(socket: &mut WebSocket, state: MintState) {
 
 
                 let result = match deserialize_request(&text) {
-                    Ok(request) => process(&mut context, request).await,
+                    Ok(request) => process(context, request).await,
                     Err(Rejection::Ignored) => continue,
                     Err(Rejection::Answered(err, request_id)) => {
                         tracing::error!("Rejected ws request: {err:?}");
@@ -635,10 +723,12 @@ mod tests {
             cache: Arc::new(HttpCache::default()),
         };
         let (publisher, _receiver) = tokio::sync::mpsc::channel(100);
+        let (flush, _) = tokio::sync::watch::channel(false);
         WsContext {
             state,
             subscriptions: HashMap::new(),
             publisher,
+            flush,
         }
     }
 

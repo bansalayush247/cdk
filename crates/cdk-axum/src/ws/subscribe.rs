@@ -57,11 +57,41 @@ pub(crate) async fn handle(
 
     let publisher = context.publisher.clone();
     let sub_id_for_sender = sub_id.clone();
+    let mut flush = context.flush.subscribe();
     context.subscriptions.insert(
         sub_id.clone(),
         tokio::spawn(async move {
-            while let Some(response) = subscription.recv().await {
-                let _ = publisher.try_send((sub_id_for_sender.clone(), response.into_inner()));
+            // Set once the connection is closing. The forwarder then hands
+            // over what the subscription already holds, so the client is
+            // still told, and ends.
+            let mut flushing = false;
+            loop {
+                let response = match flushing {
+                    false => tokio::select! {
+                        biased;
+                        response = subscription.recv() => response,
+                        _ = async { let _ = flush.wait_for(|flush| *flush).await; } => {
+                            flushing = true;
+                            continue;
+                        }
+                    },
+                    true => subscription.try_recv(),
+                };
+                let Some(response) = response else {
+                    break;
+                };
+                // Wait for room in the connection's queue instead of dropping
+                // the notification: the subscription holds what the
+                // connection has not taken yet. A closing connection keeps
+                // taking, and aborts this task if the client does not keep
+                // up.
+                if publisher
+                    .send((sub_id_for_sender.clone(), response.into_inner()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
             }
         }),
     );

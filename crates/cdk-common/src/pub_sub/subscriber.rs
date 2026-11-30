@@ -4,6 +4,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 use super::pubsub::{SubReceiver, TopicTree};
 use super::{Error, Spec};
@@ -35,6 +36,7 @@ where
     topics: TopicTree<S>,
     subscribed_to: Vec<S::Topic>,
     receiver: Option<SubReceiver<S>>,
+    backfill: Option<JoinHandle<()>>,
 }
 
 impl<S> ActiveSubscription<S>
@@ -49,6 +51,7 @@ where
         topics: TopicTree<S>,
         subscribed_to: Vec<S::Topic>,
         receiver: Option<SubReceiver<S>>,
+        backfill: Option<JoinHandle<()>>,
     ) -> Self {
         Self {
             id,
@@ -57,6 +60,7 @@ where
             subscribed_to,
             topics,
             receiver,
+            backfill,
         }
     }
 
@@ -85,6 +89,10 @@ where
     S: Spec + 'static,
 {
     fn drop(&mut self) {
+        if let Some(backfill) = self.backfill.take() {
+            backfill.abort();
+        }
+
         // remove the listener
         let mut topics = self.topics.write();
         for index in self.subscribed_to.drain(..) {

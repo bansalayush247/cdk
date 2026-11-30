@@ -71,6 +71,149 @@ async fn stopping_mint_closes_websockets_and_refuses_new_ones() {
     mint.stop().await.expect("mint stops");
 }
 
+/// A notification published just before the stop still reaches its
+/// subscriber, ahead of the close frame.
+#[tokio::test]
+async fn stopping_mint_delivers_pending_notifications_before_closing() {
+    use cdk::nuts::{SecretKey, State};
+    use futures::SinkExt;
+
+    let mint = mint_connector_test::build_test_mint().await;
+    let url = serve(Arc::clone(&mint)).await;
+    let (mut socket, _) = connect_async(&url).await.expect("websocket connects");
+
+    let y = SecretKey::generate().public_key();
+    let subscribe = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "subscribe",
+        "params": { "kind": "proof_state", "filters": [y.to_string()], "subId": "sub" },
+    });
+    socket
+        .send(Message::Text(subscribe.to_string().into()))
+        .await
+        .expect("subscribe request is sent");
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .expect("the mint answers the subscribe request")
+            .expect("the websocket stays open")
+            .expect("a valid frame");
+        match message {
+            Message::Text(text) if text.as_str().contains("\"result\"") => break,
+            _ => continue,
+        }
+    }
+
+    // Nothing runs between the publish and the stop, so the notification is
+    // still on its way to the socket when the connection is told to close.
+    mint.pubsub_manager().proof_state((y, State::Spent));
+    mint.stop().await.expect("mint stops");
+
+    let mut notified = false;
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .expect("the mint closes the websocket")
+            .expect("a close frame, not an abrupt end")
+            .expect("a valid frame");
+        match message {
+            Message::Text(text) => notified |= text.as_str().contains("\"SPENT\""),
+            Message::Close(Some(frame)) => {
+                assert_eq!(frame.code, CloseCode::Away);
+                break;
+            }
+            other => panic!("expected a notification or a close frame, got {other:?}"),
+        }
+    }
+    assert!(
+        notified,
+        "the pending notification must arrive before the close frame"
+    );
+}
+
+/// More notifications than the connection queues at once are all delivered
+/// when the mint stops.
+#[tokio::test]
+async fn stopping_mint_delivers_more_pending_notifications_than_it_queues() {
+    use std::collections::HashSet;
+
+    use cdk::nuts::{SecretKey, State};
+    use futures::SinkExt;
+
+    // More than the 100 notifications a connection queues.
+    const PENDING: usize = 250;
+
+    let mint = mint_connector_test::build_test_mint().await;
+    let url = serve(Arc::clone(&mint)).await;
+    let (mut socket, _) = connect_async(&url).await.expect("websocket connects");
+
+    let ys: Vec<_> = (0..PENDING)
+        .map(|_| SecretKey::generate().public_key())
+        .collect();
+    let subscribe = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 0,
+        "method": "subscribe",
+        "params": {
+            "kind": "proof_state",
+            "filters": ys.iter().map(|y| y.to_string()).collect::<Vec<_>>(),
+            "subId": "sub",
+        },
+    });
+    socket
+        .send(Message::Text(subscribe.to_string().into()))
+        .await
+        .expect("subscribe request is sent");
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .expect("the mint answers the subscribe request")
+            .expect("the websocket stays open")
+            .expect("a valid frame");
+        match message {
+            Message::Text(text) if text.as_str().contains("\"result\"") => break,
+            _ => continue,
+        }
+    }
+
+    for y in &ys {
+        mint.pubsub_manager().proof_state((*y, State::Spent));
+    }
+    let stop = tokio::spawn({
+        let mint = Arc::clone(&mint);
+        async move { mint.stop().await }
+    });
+
+    let mut pending: HashSet<String> = ys.iter().map(|y| y.to_string()).collect();
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(5), socket.next())
+            .await
+            .expect("the mint closes the websocket")
+            .expect("a close frame, not an abrupt end")
+            .expect("a valid frame");
+        match message {
+            Message::Text(text) => {
+                let text = text.as_str();
+                if text.contains("\"SPENT\"") {
+                    pending.retain(|y| !text.contains(y.as_str()));
+                }
+            }
+            Message::Close(Some(frame)) => {
+                assert_eq!(frame.code, CloseCode::Away);
+                break;
+            }
+            other => panic!("expected a notification or a close frame, got {other:?}"),
+        }
+    }
+    assert!(
+        pending.is_empty(),
+        "{} of {PENDING} pending notifications were dropped",
+        pending.len()
+    );
+    stop.await.expect("stop joins").expect("mint stops");
+}
+
 /// A single in-memory connection with bounded buffering in each direction.
 struct SingleConnection(Option<tokio::io::DuplexStream>);
 
