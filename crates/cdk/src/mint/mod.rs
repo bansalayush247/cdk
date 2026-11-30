@@ -850,6 +850,21 @@ impl Mint {
             }
         }
 
+        // Stopping the supervisor may abort an in-flight payment handler whose
+        // dropped melt lease spawns a tracked unlock task. Wait for any such
+        // cleanup before letting the caller close the database.
+        if tokio::time::timeout(STOP_GRACE, operations.wait_idle())
+            .await
+            .is_err()
+        {
+            tracing::error!(
+                "{} cleanup operation(s) did not finish within {:?}",
+                operations.active(),
+                STOP_GRACE
+            );
+            result = Err(Error::Internal);
+        }
+
         // Stop all payment processors
         if let Err(err) = Self::stop_payment_processors(
             &mut task_state,
@@ -1379,7 +1394,9 @@ impl Mint {
             return Ok(());
         };
 
-        let Some(mut lease) = melt::lease::MeltLease::claim(localstore, &mut quote).await? else {
+        let Some(mut lease) =
+            melt::lease::MeltLease::claim(localstore, &mut quote, &mint.operations).await?
+        else {
             return Ok(());
         };
         let result = lease
